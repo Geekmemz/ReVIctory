@@ -888,6 +888,7 @@ mod tests {
     #[test]
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Condvar, Mutex};
         hooks::wrap_own();
         record::make_room();
@@ -924,14 +925,19 @@ mod tests {
         let other = worker.join().unwrap();
         // A contended lock.
         let held = lock.lock().unwrap();
+        let second_ready = Arc::new(AtomicBool::new(false));
         let second = {
-            let lock = lock.clone();
+            let (lock, ready) = (lock.clone(), second_ready.clone());
             std::thread::spawn(move || {
+                ready.store(true, Ordering::Release);
                 drop(lock.lock().unwrap());
                 record::thread()
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        while !second_ready.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
         drop(held);
         let second = second.join().unwrap();
         let data = record::end();
@@ -940,8 +946,11 @@ mod tests {
         let chain = trace.chain(me, last, first);
         let work: u64 = chain.iter().filter(|p| p.thread == other && p.cause == "the work of a test").map(|p| p.to - p.from).sum();
         assert!(ms(work) >= 20.0, "{chain:?}");
-        let contended = trace.waits[&second]
-            .iter()
+        let contended = trace
+            .waits
+            .get(&second)
+            .into_iter()
+            .flatten()
             .filter(|w| ms(w.t1 - w.t0) >= 10.0)
             .find_map(|w| trace.waker(second, w));
         assert_eq!(contended.map(|c| c.0), Some(me));
